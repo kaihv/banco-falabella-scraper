@@ -6,6 +6,7 @@ import { runScraper } from "../infrastructure/scraper-runner.js";
 import type { BrowserSession } from "../infrastructure/browser.js";
 import { detect2FA, waitFor2FA } from "../actions/two-factor.js";
 import { detectLoginError } from "../actions/login.js";
+import { clickByText } from "../actions/navigation.js";
 
 // ─── BCI Pyme constants ──────────────────────────────────────────
 //
@@ -20,8 +21,12 @@ import { detectLoginError } from "../actions/login.js";
 // historial disponible.
 
 const LOGIN_URL = "https://www.bci.cl/corporativo/banco-en-linea/pyme";
-const CUENTAS_PREFIX = "https://oss.bci.cl/ms-oss-cuentas/v2/cuentas";
+// La versión del endpoint cambia sola (v2 → v2.14 en agosto 2026), así que se
+// matchea por regex tolerante a versión en vez de por prefijo fijo.
+const CUENTAS_RE = /oss\.bci\.cl\/ms-oss-cuentas\/v[\d.]+\/cuentas/;
 const MOVIMIENTOS_RE = /oss\.bci\.cl\/bff-oss-resumen-cta\/v[\d.]+\/cuentas\/movimientos/;
+// Pantalla intermedia post-login de registro de dispositivo (normativa CMF).
+const DEVICE_TRUST_RE = /dispositivos?-?confianza/i;
 
 // Cuántos años de historial pedir y tope de registros por cuenta.
 const HISTORY_YEARS = 6;
@@ -117,6 +122,47 @@ export function normalizeMovements(
   return out;
 }
 
+/**
+ * Tras el login BCI puede interponer la pantalla "Registra tu Dispositivo de
+ * confianza" (opcional, por normativa CMF), que deja la sesión detenida en
+ * login.bci.cl y nunca llega al portal OSS. La omitimos con el botón "Omitir":
+ * registrar el Chrome del scraper como dispositivo de confianza sería una
+ * decisión de seguridad que no nos corresponde tomar.
+ *
+ * @returns true si no quedamos atrapados en la pantalla.
+ */
+async function skipDeviceRegistration(page: Page, debugLog: string[]): Promise<boolean> {
+  const onDeviceScreen = async (): Promise<boolean> => {
+    if (DEVICE_TRUST_RE.test(page.url())) return true;
+    try {
+      return await page.evaluate(() =>
+        /dispositivo de confianza/i.test(document.body?.innerText ?? ""));
+    } catch { return false; }
+  };
+
+  if (!(await onDeviceScreen())) return true;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    debugLog.push(`3b. Omitiendo registro de dispositivo de confianza (intento ${attempt})...`);
+    // Solo "button, a": el default de clickByText incluye div/span y hace match
+    // por `includes`, así que un contenedor haría match antes que el botón real.
+    const clicked = await clickByText(page, ["omitir"], "button, a");
+    if (!clicked) {
+      await delay(1500); // la SPA Angular puede no haber montado aún
+      continue;
+    }
+    // Espera a salir del host de login hacia el portal (bel/oss.bci.cl).
+    for (let i = 0; i < 30 && (await onDeviceScreen()); i++) await delay(500);
+    if (!(await onDeviceScreen())) {
+      debugLog.push("  Pantalla de dispositivo de confianza omitida.");
+      await delay(3000); // deja cargar el portal
+      return true;
+    }
+  }
+
+  return false;
+}
+
 async function bciPymeLogin(
   page: Page, rut: string, password: string, debugLog: string[],
   doSave: (page: Page, name: string) => Promise<void>,
@@ -183,6 +229,17 @@ async function bciPymeLogin(
       return { success: false, error: "Timeout esperando segundo factor.", screenshot: ss as string };
     }
     await delay(3000);
+  }
+
+  if (!(await skipDeviceRegistration(page, debugLog))) {
+    await doSave(page, "03c-dispositivo-confianza");
+    const ss = await page.screenshot({ encoding: "base64" });
+    return {
+      success: false,
+      error: "Bloqueado en la pantalla 'Registra tu Dispositivo de confianza': no se " +
+        "encontró el botón 'Omitir' (¿BCI la hizo obligatoria?). Revisa con --headful.",
+      screenshot: ss as string,
+    };
   }
 
   const loginError = await detectLoginError(page);
@@ -299,11 +356,18 @@ async function scrapeBciPyme(session: BrowserSession, options: ScraperOptions): 
   // Capturamos la respuesta de cuentas y la request de movimientos vía CDP.
   let cuentas: OssCuentasResponse | undefined;
   let movTemplate: MovRequestTemplate | undefined;
+  const seenUrls: string[] = [];
   const onResponse = async (resp: HTTPResponse) => {
     const url = resp.url();
+    if (process.env.BCIPYME_DEBUG_URLS && /bci\.cl/.test(url)) {
+      seenUrls.push(`${resp.request().method()} ${resp.status()} ${url}`);
+    }
     try {
-      if (url.startsWith(CUENTAS_PREFIX) && resp.request().method() === "POST") {
-        cuentas = (await resp.json()) as OssCuentasResponse;
+      if (CUENTAS_RE.test(url) && resp.request().method() === "POST") {
+        // Solo la respuesta que realmente trae el listado: al matchear por regex
+        // una sub-ruta (…/cuentas/algo) podría pisar la buena con un body sin cuentas.
+        const body = (await resp.json()) as OssCuentasResponse;
+        if (Array.isArray(body?.detalleCuentas)) cuentas = body;
       } else if (MOVIMIENTOS_RE.test(url) && !movTemplate) {
         const req = resp.request();
         const body = req.postData();
@@ -328,6 +392,33 @@ async function scrapeBciPyme(session: BrowserSession, options: ScraperOptions): 
     for (let i = 0; i < 20 && !cuentas; i++) await delay(500);
     const accountList = cuentas?.detalleCuentas ?? [];
     debugLog.push(`5. Cuentas detectadas: ${accountList.length}`);
+    if (process.env.BCIPYME_DEBUG_URLS) {
+      debugLog.push(`URLS(${seenUrls.length}):\n${[...new Set(seenUrls)].join("\n")}`);
+    }
+    if (process.env.BCIPYME_DEBUG_PAGE) {
+      debugLog.push(`PAGE URL: ${page.url()}`);
+      for (const f of page.frames()) {
+        try {
+          const t = await f.evaluate(() => document.body?.innerText?.slice(0, 2000) ?? "");
+          if (t.trim()) debugLog.push(`--- FRAME ${f.url()}\n${t}`);
+        } catch { /* cross-origin */ }
+      }
+    }
+
+    // Sin cuentas no hay nada que raspar, y devolver success con accounts:[]
+    // haría que el consumidor lo tome por "no hubo movimientos nuevos". Suele
+    // significar que el banco interpuso una pantalla que no supimos saltar.
+    if (accountList.length === 0) {
+      await doSave(page, "05-sin-cuentas");
+      const ss = doScreenshots ? ((await page.screenshot({ encoding: "base64" })) as string) : undefined;
+      return {
+        success: false, bank, accounts: [],
+        error: `No se detectaron cuentas tras el login (URL actual: ${page.url()}). ` +
+          "Probablemente el banco cambió la UI o interpuso una pantalla intermedia. " +
+          "Diagnostica con BCIPYME_DEBUG_PAGE=1 / BCIPYME_DEBUG_URLS=1.",
+        screenshot: ss, debug: debugLog.join("\n"),
+      };
+    }
 
     // Gatilla la API de movimientos para capturar la plantilla de request.
     progress("Extrayendo movimientos...");
@@ -335,7 +426,7 @@ async function scrapeBciPyme(session: BrowserSession, options: ScraperOptions): 
     for (let i = 0; i < 30 && !movTemplate; i++) await delay(500);
 
     const accounts: AccountBalance[] = [];
-    if (movTemplate && accountList.length > 0) {
+    if (movTemplate) {
       const multi = accountList.length > 1;
       for (const acc of accountList) {
         const movements = await fetchAccountMovements(page, movTemplate, acc, debugLog, includeDetails);
